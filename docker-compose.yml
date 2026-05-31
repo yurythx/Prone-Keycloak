@@ -1,0 +1,120 @@
+# Sandbox local (Dev/Test)
+#
+# - Rede dedicada: sandbox-net (bridge)
+# - Restart policy: unless-stopped (para retomar automaticamente após reinícios)
+# - Volumes nomeados: persistência de dados de teste ao derrubar/subir os containers
+#
+# Observação sobre portas:
+# - Onde houver publicação de portas, foi utilizado o bind em 127.0.0.1 quando aplicável para restringir o acesso ao host local.
+services:
+  # 1) Provedor de Identidade (Keycloak)
+  # - Console/admin: http://localhost:8080
+  # - Health endpoints: por padrão no management port 9000 (/health, /health/live, /health/ready) quando KC_HEALTH_ENABLED=true
+  keycloak-auth:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: keycloak-auth
+    command: ["start-dev"]
+    restart: unless-stopped
+    environment:
+      # Credenciais administrativas padrão (somente Sandbox)
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin_password
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      # Exposição local do Keycloak (admin/console) restrita ao host
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Persistência de dados do Keycloak (realms, users, etc.)
+      - keycloak_test_data:/opt/keycloak/data
+    networks:
+      - sandbox-net
+    healthcheck:
+      # O Keycloak não traz curl/wget por padrão; usamos o "source-file launcher" do Java para testar o endpoint.
+      test:
+        - CMD-SHELL
+        - >-
+          [ -f /tmp/HealthCheck.java ]
+          || printf '%s\n' 'public class HealthCheck { public static void main(String[] args) throws Exception { var c = (java.net.HttpURLConnection) new java.net.URL(args[0]).openConnection(); c.setConnectTimeout(3000); c.setReadTimeout(3000); c.connect(); System.exit(c.getResponseCode() == 200 ? 0 : 1); } }'
+          > /tmp/HealthCheck.java;
+          java /tmp/HealthCheck.java http://127.0.0.1:9000/health/live
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # 2) Back-end da API (Plone Backend Core)
+  # - Comunicação interna: http://plone-api:8080/Plone
+  # - Mapeamento opcional para o host (localhost): http://localhost:8081/Plone
+  plone-api:
+    image: plone/plone-backend:6.0
+    container_name: plone-api
+    restart: unless-stopped
+    environment:
+      # Cria automaticamente o site inicial "Plone" no primeiro start
+      SITE: Plone
+    expose:
+      # Disponibiliza a porta apenas para a rede Docker (sem publicação direta)
+      - "8080"
+    ports:
+      # Bind em loopback para atender ao RAZZLE_API_PATH (acesso via navegador) sem expor para a rede externa
+      - "127.0.0.1:8081:8080"
+    volumes:
+      # Persistência do Plone (ZODB/filestorage, blobstorage, etc.)
+      - plone_test_data:/data
+    networks:
+      - sandbox-net
+    healthcheck:
+      # Healthcheck via endpoint padrão de health do Plone
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS http://127.0.0.1:8080/Plone/@@healthcheck >/dev/null
+          || wget -qO- http://127.0.0.1:8080/Plone/@@healthcheck >/dev/null
+          || (wget -qO- http://127.0.0.1:8080/ok | grep -q "OK")
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # 3) Interface Visual (Plone Frontend / Volto)
+  # - UI: http://localhost:3000
+  plone-web:
+    image: plone/plone-frontend:19
+    container_name: plone-web
+    restart: unless-stopped
+    environment:
+      # URL usada pelo bundle/cliente no navegador (host)
+      RAZZLE_API_PATH: http://localhost:8081/Plone
+      # URL usada internamente (container -> container)
+      RAZZLE_INTERNAL_API_PATH: http://plone-api:8080/Plone
+      RAZZLE_DEV_PROXY_API_PATH: http://plone-api:8080/Plone
+      PLONE_API_PATH: http://plone-api:8080/Plone
+    ports:
+      - "3000:3000"
+    depends_on:
+      # Garante que o front-end só inicia após o back-end estar saudável
+      plone-api:
+        condition: service_healthy
+    networks:
+      - sandbox-net
+    healthcheck:
+      # Healthcheck básico do Node/Volto
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:3000/ >/dev/null || wget -qO- http://127.0.0.1:3000/ >/dev/null",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+# Rede bridge dedicada para isolar os serviços do restante do Docker host
+networks:
+  sandbox-net:
+    driver: bridge
+
+# Volumes nomeados para persistência de dados no Sandbox
+volumes:
+  keycloak_test_data:
+  plone_test_data:
